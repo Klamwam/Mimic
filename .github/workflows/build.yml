@@ -1,0 +1,389 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Crear proyecto
+        run: |
+          mkdir -p proj/app
+          cat > proj/app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.mimic"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.mimic"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p proj/app/src/main
+          cat > proj/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application android:label="@string/app_name">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service android:name=".CaptureService"
+                      android:foregroundServiceType="mediaProjection"
+                      android:exported="false" />
+
+                  <service android:name=".MimicAccessibilityService"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/mimic
+          cat > proj/app/src/main/java/com/example/mimic/CaptureService.kt <<'EOF'
+          package com.example.mimic
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import java.nio.ByteBuffer
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.hypot
+          import kotlin.math.sin
+
+          class CaptureService : Service() {
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var prevX = -1f
+              private var prevY = -1f
+              private var lastT = 0L
+              private var lastAtk = 0L
+              private var lastWander = 0L
+              private var wanderAngle = 0.0
+
+              // true = farmear dinosaurios | false = copiar a otro jugador
+              private val FARM = true
+
+              // Solo modo copiar (FARM = false): color RGB del otro jugador y tolerancia.
+              private val tr = 255; private val tg = 0; private val tb = 0
+              private val tol = 35
+
+              // Farmeo: barra de vida ROJA del enemigo (la tuya es verde)
+              private val MIN_RUN = 8   // ancho minimo de la barra (en px reducidos); baja si no detecta
+
+              // Posicion de tu personaje en pantalla (0..1) y del boton "Ataque" (de tu captura)
+              private val PLAYER_X = 0.40f; private val PLAYER_Y = 0.55f
+              private val ATK_X = 0.79f; private val ATK_Y = 0.845f
+
+              private fun isRed(b: ByteBuffer, o: Int): Boolean {
+                  val r = b.get(o).toInt() and 0xFF
+                  val g = b.get(o + 1).toInt() and 0xFF
+                  val bl = b.get(o + 2).toInt() and 0xFF
+                  return r > 170 && g < 60 && bl < 60
+              }
+
+              override fun onBind(i: Intent?) = null
+
+              override fun onStartCommand(intent: Intent?, f: Int, id: Int): Int {
+                  if (intent == null) { stopSelf(); return START_NOT_STICKY }
+
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("mimic", "Mimic", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "mimic")
+                      .setContentTitle("Mimic activo")
+                      .setSmallIcon(android.R.drawable.ic_menu_camera).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+                  val code = intent.getIntExtra("code", 0)
+                  @Suppress("DEPRECATION")
+                  val data = intent.getParcelableExtra<Intent>("data") ?: return START_NOT_STICKY
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val mp = mpm.getMediaProjection(code, data)
+                  mp.registerCallback(object : MediaProjection.Callback() {}, Handler(Looper.getMainLooper()))
+                  projection = mp
+
+                  val m = resources.displayMetrics
+                  val w = m.widthPixels / 4
+                  val h = m.heightPixels / 4
+                  val rd = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                  reader = rd
+                  mp.createVirtualDisplay("mimic", w, h, m.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, null)
+
+                  rd.setOnImageAvailableListener({ r ->
+                      val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                      try {
+                          val now = SystemClock.uptimeMillis()
+                          if (now - lastT < 120) return@setOnImageAvailableListener
+                          lastT = now
+
+                          val p = img.planes[0]
+                          val buf = p.buffer
+                          var sx = 0L; var sy = 0L; var cnt = 0
+                          for (y in 0 until img.height step 2) {
+                              for (x in 0 until img.width step 2) {
+                                  val o = y * p.rowStride + x * p.pixelStride
+                                  val rr = buf.get(o).toInt() and 0xFF
+                                  val gg = buf.get(o + 1).toInt() and 0xFF
+                                  val bb = buf.get(o + 2).toInt() and 0xFF
+                                  if (abs(rr - tr) < tol && abs(gg - tg) < tol && abs(bb - tb) < tol) {
+                                      sx += x; sy += y; cnt++
+                                  }
+                              }
+                          }
+                          val svc = MimicAccessibilityService.instance ?: return@setOnImageAvailableListener
+
+                          if (FARM) {
+                              // Buscar barras rojas (filas de pixeles rojos seguidos), ignorando el HUD superior
+                              var found = false
+                              var bestD = Float.MAX_VALUE
+                              var bx = 0f; var by = 0f
+                              val y0 = (img.height * 0.15f).toInt()
+                              val y1 = (img.height * 0.92f).toInt()
+                              for (y in y0 until y1) {
+                                  var run = 0
+                                  for (x in 0..img.width) {
+                                      val red = x < img.width && isRed(buf, y * p.rowStride + x * p.pixelStride)
+                                      if (red) { run++ } else {
+                                          if (run >= MIN_RUN) {
+                                              val cx = (x - run / 2f) / img.width
+                                              val cy = y / img.height.toFloat()
+                                              val d = hypot(cx - PLAYER_X, cy - PLAYER_Y)
+                                              if (d < bestD) { bestD = d; bx = cx; by = cy; found = true }
+                                          }
+                                          run = 0
+                                      }
+                                  }
+                              }
+                              if (found) {
+                                  // La barra esta sobre la cabeza del enemigo: apuntar un poco mas abajo
+                                  val dx = bx - PLAYER_X
+                                  val dy = (by + 0.08f) - PLAYER_Y
+                                  val d = hypot(dx, dy)
+                                  if (d > 0.10f) svc.move(dx / d, dy / d)
+                              } else {
+                                  // Sin enemigos a la vista: patrullar
+                                  if (now - lastWander > 1500) { wanderAngle += 1.2; lastWander = now }
+                                  svc.move(cos(wanderAngle).toFloat(), sin(wanderAngle).toFloat())
+                              }
+                              if (now - lastAtk > 600) { svc.tap(ATK_X, ATK_Y); lastAtk = now }
+                          } else if (cnt > 15) {
+                              val cx = sx.toFloat() / cnt
+                              val cy = sy.toFloat() / cnt
+                              if (prevX >= 0) {
+                                  val dx = cx - prevX; val dy = cy - prevY
+                                  val d = hypot(dx, dy)
+                                  if (d > 1.5f) svc.move(dx / d, dy / d)
+                              }
+                              prevX = cx; prevY = cy
+                          } else { prevX = -1f }
+                          Unit
+                      } finally {
+                          img.close()
+                      }
+                  }, Handler(Looper.getMainLooper()))
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  reader?.close()
+                  projection?.stop()
+                  super.onDestroy()
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/mimic
+          cat > proj/app/src/main/java/com/example/mimic/MainActivity.kt <<'EOF'
+          package com.example.mimic
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+
+          class MainActivity : Activity() {
+              private val REQ = 1
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val l = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  l.addView(Button(this).apply {
+                      text = "1. Activar accesibilidad (Mimic)"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  l.addView(Button(this).apply {
+                      text = "2. Iniciar captura y copiar"
+                      setOnClickListener {
+                          val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                          startActivityForResult(mpm.createScreenCaptureIntent(), REQ)
+                      }
+                  })
+                  l.addView(Button(this).apply {
+                      text = "Detener"
+                      setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
+                  })
+                  setContentView(l)
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (req == REQ && res == RESULT_OK && data != null) {
+                      startForegroundService(
+                          Intent(this, CaptureService::class.java)
+                              .putExtra("code", res).putExtra("data", data)
+                      )
+                  }
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/example/mimic
+          cat > proj/app/src/main/java/com/example/mimic/MimicAccessibilityService.kt <<'EOF'
+          package com.example.mimic
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.os.SystemClock
+          import android.view.accessibility.AccessibilityEvent
+
+          class MimicAccessibilityService : AccessibilityService() {
+              companion object { var instance: MimicAccessibilityService? = null }
+
+              private var lastMove = 0L
+
+              override fun onServiceConnected() { instance = this }
+              override fun onUnbind(i: Intent?): Boolean { instance = null; return super.onUnbind(i) }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              // Mueve el joystick (zona izquierda de la pantalla) hacia (dx, dy) normalizado
+              fun move(dx: Float, dy: Float) {
+                  val now = SystemClock.uptimeMillis()
+                  if (now - lastMove < 200) return
+                  lastMove = now
+                  val m = resources.displayMetrics
+                  val cx = m.widthPixels * 0.15f   // joystick (ajusta)
+                  val cy = m.heightPixels * 0.70f
+                  val path = Path().apply {
+                      moveTo(cx, cy)
+                      lineTo(cx + dx * 120f, cy + dy * 120f)
+                  }
+                  dispatchGesture(
+                      GestureDescription.Builder()
+                          .addStroke(GestureDescription.StrokeDescription(path, 0, 220)).build(),
+                      null, null
+                  )
+              }
+
+              // Toque en una posicion relativa (0..1) de la pantalla
+              fun tap(xf: Float, yf: Float) {
+                  val m = resources.displayMetrics
+                  val path = Path().apply { moveTo(m.widthPixels * xf, m.heightPixels * yf) }
+                  dispatchGesture(
+                      GestureDescription.Builder()
+                          .addStroke(GestureDescription.StrokeDescription(path, 0, 50)).build(),
+                      null, null
+                  )
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/res/values
+          cat > proj/app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">Mimic</string>
+          </resources>
+          EOF
+          mkdir -p proj/app/src/main/res/xml
+          cat > proj/app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/app_name" />
+          EOF
+          cat > proj/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > proj/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          cat > proj/settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Mimic"
+          include(":app")
+          EOF
+      - name: Compilar
+        run: cd proj && gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mimic-APK
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
+          
