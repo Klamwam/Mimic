@@ -101,25 +101,43 @@ jobs:
               private var lastWander = 0L
               private var lastStatus = 0L
               private var wanderAngle = -Math.PI / 2
+              private var progD = Float.MAX_VALUE
+              private var progT = 0L
+              private var unstickUntil = 0L
+              private var ux = 0f
+              private var uy = 0f
+              private var lastAtkTap = 0L
+              private var lastSkillTap = 0L
+              private var lastJumpTap = 0L
+              private var ringStart = 0L
+              private var ringIgnoreUntil = 0L
+              private var startAt = 0L
               private lateinit var nm: NotificationManager
               private lateinit var nb: Notification.Builder
-
-              // ---- AJUSTES (valores sacados de tu captura) ----
-              private val MIN_RUN = 6            // ancho minimo de la barra roja (baja a 4 si no detecta)
-              private val PLAYER_X = 0.50f       // donde esta tu personaje en pantalla
-              private val BODY_Y = 0.62f         // centro de tu cuerpo (para ignorar tu camiseta roja)
-              private val FEET_Y = 0.72f         // tus pies (referencia para caminar)
               private val sp by lazy { getSharedPreferences("mimic", Context.MODE_PRIVATE) }
-              private val ATK_X = 0.825f         // boton "Ataque"
+
+              // ---- POSICIONES (de tus capturas, como fraccion de la pantalla) ----
+              private val MIN_RUN = 6            // ancho minimo de la barra roja
+              private val PLAYER_X = 0.48f       // tu personaje
+              private val BODY_Y = 0.56f
+              private val FEET_Y = 0.65f
+              private val ATK_X = 0.825f         // boton Ataque
               private val ATK_Y = 0.723f
+              private val JUMP_X = 0.89f         // boton de salto
+              private val JUMP_Y = 0.871f
+              private val SKILL_X = 0.50f        // habilidad Fang Fury (abajo al centro)
+              private val SKILL_Y = 0.906f
+              private val AUTO_X = 0.462f        // boton Automatico (arriba)
+              private val AUTO_Y = 0.078f
 
               override fun onBind(i: Intent?) = null
 
-              private fun isRed(b: ByteBuffer, o: Int): Boolean {
-                  val r = b.get(o).toInt() and 0xFF
-                  val g = b.get(o + 1).toInt() and 0xFF
-                  val bl = b.get(o + 2).toInt() and 0xFF
-                  return r > 150 && g < 90 && bl < 90 && (r - g) > 90 && (r - bl) > 90
+              private fun isDark(b: ByteBuffer, rs: Int, ps: Int, x: Int, y: Int, w: Int): Boolean {
+                  if (x < 0 || x >= w) return false
+                  val o = y * rs + x * ps
+                  return (b.get(o).toInt() and 0xFF) < 60 &&
+                      (b.get(o + 1).toInt() and 0xFF) < 60 &&
+                      (b.get(o + 2).toInt() and 0xFF) < 60
               }
 
               private fun status(t: String, now: Long) {
@@ -148,6 +166,14 @@ jobs:
                   mp.registerCallback(object : MediaProjection.Callback() {}, Handler(Looper.getMainLooper()))
                   projection = mp
 
+                  startAt = 0L
+                  if (sp.getBoolean("autobtn", false)) {
+                      startAt = SystemClock.uptimeMillis() + 3500
+                      Handler(Looper.getMainLooper()).postDelayed({
+                          MimicAccessibilityService.instance?.tap(AUTO_X, AUTO_Y)
+                      }, 1500)
+                  }
+
                   val m = resources.displayMetrics
                   val w = m.widthPixels / 4
                   val h = m.heightPixels / 4
@@ -172,70 +198,163 @@ jobs:
                   }, Handler(Looper.getMainLooper()))
                   return START_NOT_STICKY
               }
+              
+              private fun actions(svc: MimicAccessibilityService, now: Long, enemy: Boolean) {
+                  if (sp.getBoolean("jump", true) && now - lastJumpTap > 800) {
+                      svc.tap(JUMP_X, JUMP_Y)
+                      lastJumpTap = now
+                  }
+                  if (enemy) {
+                      if (sp.getBoolean("atk", true) && now - lastAtkTap > 350) {
+                          svc.tap(ATK_X, ATK_Y)
+                          lastAtkTap = now
+                      }
+                      if (sp.getBoolean("skill", true) && now - lastSkillTap > 1100) {
+                          svc.tap(SKILL_X, SKILL_Y)
+                          lastSkillTap = now
+                      }
+                  }
+              }
 
               private fun process(img: Image, now: Long) {
                   val svc = MimicAccessibilityService.instance
                   if (svc == null) { status("Activa la accesibilidad de Mimic", now); return }
+                  if (now < startAt) { status("Activando Automatico...", now); return }
 
-                  var stop = sp.getFloat("stop", 0.12f)   // alcance de parada
-                  if (sp.getBoolean("auto", true)) {
-                      // Alcance automatico: sube y baja entre 0.05 y 0.30 cada 8 segundos
-                      val period = 8000L
-                      val t = (now % period).toFloat() / period
-                      val tri = if (t < 0.5f) t * 2f else (1f - t) * 2f
-                      stop = 0.05f + 0.25f * tri
-                  }
-                  val off = sp.getFloat("off", 0.30f)     // de la barra roja hacia el cuerpo del enemigo
+                  val stop = sp.getFloat("stop", 0.06f)   // alcance de parada
+                  val off = sp.getFloat("off", 0.20f)     // de la barra roja hacia el cuerpo del enemigo
                   val vg = sp.getFloat("vg", 0.60f)       // peso del avance vertical
+                  val useRing = sp.getBoolean("ring", true)
 
                   val p = img.planes[0]
                   val buf = p.buffer
+                  val rs = p.rowStride
+                  val ps = p.pixelStride
                   val w = img.width
                   val h = img.height
-                  val y0 = (h * 0.08f).toInt()
-                  val y1 = (h * 0.92f).toInt()
+                  val y0 = (h * 0.10f).toInt()
+                  val y1 = (h * 0.90f).toInt()
 
                   var found = false
                   var bestD = Float.MAX_VALUE
                   var bdx = 0f
                   var bdy = 0f
+                  var ringN = 0
+                  var ringSx = 0L
+                  var ringSy = 0L
+
                   for (y in y0 until y1) {
                       val fy = y / h.toFloat()
                       var run = 0
+                      var rrun = 0
+                      var rsx = 0L
                       for (x in 0..w) {
                           var red = false
+                          var ring = false
                           if (x < w) {
                               val fx = x / w.toFloat()
-                              // ignorar la zona de tu propio personaje (camiseta roja)
-                              val mine = abs(fx - PLAYER_X) < 0.08f && fy > BODY_Y - 0.12f && fy < BODY_Y + 0.25f
-                              red = !mine && isRed(buf, y * p.rowStride + x * p.pixelStride)
+                              // ignorar tu personaje y los botones de la derecha
+                              val mine = abs(fx - PLAYER_X) < 0.08f && fy > BODY_Y - 0.16f && fy < BODY_Y + 0.20f
+                              if (!mine && fx < 0.80f) {
+                                  val o = y * rs + x * ps
+                                  val r = buf.get(o).toInt() and 0xFF
+                                  val g = buf.get(o + 1).toInt() and 0xFF
+                                  val bl = buf.get(o + 2).toInt() and 0xFF
+                                  red = r > 150 && g < 90 && bl < 90 && (r - g) > 90 && (r - bl) > 90
+                                  ring = r > 200 && g in 155..220 && bl < 60
+                              }
                           }
+
+                          // Barra de vida roja: el rojo debe tener el fondo OSCURO de la barra al lado
                           if (red) {
                               run++
                           } else {
-                              if (run >= MIN_RUN) {
-                                  val ex = (x - run / 2f) / w - PLAYER_X
-                                  val ey = (fy + off - FEET_Y) * vg
-                                  val d = hypot(ex, ey)
-                                  if (d < bestD) { bestD = d; bdx = ex; bdy = ey; found = true }
+                              if (run in MIN_RUN..90) {
+                                  val edge = isDark(buf, rs, ps, x, y, w) || isDark(buf, rs, ps, x - run - 1, y, w)
+                                  if (edge) {
+                                      val ex = (x - run / 2f) / w - PLAYER_X
+                                      val ey = (fy + off - FEET_Y) * vg
+                                      val d = hypot(ex, ey)
+                                      if (d < bestD) { bestD = d; bdx = ex; bdy = ey; found = true }
+                                  }
                               }
                               run = 0
+                          }
+
+                          // Aro naranja (furia): tramos cortos amarillo-naranja
+                          if (ring) {
+                              rrun++
+                              rsx += x
+                          } else {
+                              if (rrun in 3..30) {
+                                  ringN += rrun
+                                  ringSx += rsx
+                                  ringSy += rrun.toLong() * y
+                              }
+                              rrun = 0
+                              rsx = 0L
                           }
                       }
                   }
 
+                  // 1) Aro de furia: tiene prioridad, con limite de 7 s por intento
+                  if (useRing && ringN >= 12 && now > ringIgnoreUntil) {
+                      if (ringStart == 0L) ringStart = now
+                      if (now - ringStart > 7000) {
+                          ringIgnoreUntil = now + 15000
+                          ringStart = 0L
+                      } else {
+                          val ex = ringSx.toFloat() / ringN / w - PLAYER_X
+                          val ey = ringSy.toFloat() / ringN / h - FEET_Y
+                          val d = hypot(ex, ey)
+                          status("Aro de furia d=" + String.format("%.2f", d), now)
+                          if (d > 0.04f) svc.drive(ex / d, ey / d) else svc.drive(0f, 0f)
+                          actions(svc, now, false)
+                          return
+                      }
+                  } else {
+                      ringStart = 0L
+                  }
+
+                  // 2) Enemigos
                   if (found) {
                       status("Enemigo d=" + String.format("%.2f", bestD) + " (alcance " + String.format("%.2f", stop) + ")", now)
-                      if (bestD > stop) svc.act(bdx / bestD, bdy / bestD, true, ATK_X, ATK_Y)
-                      else svc.act(0f, 0f, true, ATK_X, ATK_Y)
+                      if (now < unstickUntil) {
+                          svc.drive(ux, uy)
+                      } else if (bestD > stop) {
+                          svc.drive(bdx / bestD, bdy / bestD)
+                          if (bestD < progD - 0.03f) {
+                              progD = bestD
+                              progT = now
+                          } else if (now - progT > 2500) {
+                              // Atascado (pared u obstaculo): saltar y probar otra direccion
+                              val a = Math.random() * 2.0 * Math.PI
+                              ux = cos(a).toFloat()
+                              uy = sin(a).toFloat()
+                              unstickUntil = now + 1000
+                              svc.tap(JUMP_X, JUMP_Y)
+                              progD = Float.MAX_VALUE
+                              progT = now
+                          }
+                      } else {
+                          svc.drive(0f, 0f)
+                          progD = Float.MAX_VALUE
+                          progT = now
+                      }
+                      actions(svc, now, true)
                   } else {
                       status("Buscando enemigos...", now)
-                      if (now - lastWander > 2500) { wanderAngle += 1.0; lastWander = now }
-                      svc.act(cos(wanderAngle).toFloat(), sin(wanderAngle).toFloat(), false, ATK_X, ATK_Y)
+                      if (now - lastWander > 2500) {
+                          wanderAngle += 1.0
+                          lastWander = now
+                      }
+                      svc.drive(cos(wanderAngle).toFloat(), sin(wanderAngle).toFloat())
+                      actions(svc, now, false)
                   }
               }
 
               override fun onDestroy() {
+                  MimicAccessibilityService.instance?.drive(0f, 0f)
                   reader?.close()
                   projection?.stop()
                   super.onDestroy()
@@ -255,6 +374,7 @@ jobs:
           import android.widget.Button
           import android.widget.CheckBox
           import android.widget.LinearLayout
+          import android.widget.ScrollView
           import android.widget.SeekBar
           import android.widget.TextView
 
@@ -263,35 +383,50 @@ jobs:
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
-                  val l = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(48, 96, 48, 48)
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.setPadding(48, 96, 48, 96)
+
+                  val b1 = Button(this)
+                  b1.text = "1. Activar accesibilidad (Mimic)"
+                  b1.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  l.addView(b1)
+
+                  val b2 = Button(this)
+                  b2.text = "2. Iniciar captura y farmear"
+                  b2.setOnClickListener {
+                      val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      startActivityForResult(mpm.createScreenCaptureIntent(), REQ)
                   }
-                  l.addView(Button(this).apply {
-                      text = "1. Activar accesibilidad (Mimic)"
-                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-                  })
-                  l.addView(Button(this).apply {
-                      text = "2. Iniciar captura y farmear"
-                      setOnClickListener {
-                          val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                          startActivityForResult(mpm.createScreenCaptureIntent(), REQ)
-                      }
-                  })
-                  l.addView(Button(this).apply {
-                      text = "Detener"
-                      setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
-                  })
-                  val sp0 = getSharedPreferences("mimic", Context.MODE_PRIVATE)
-                  val cb = CheckBox(this)
-                  cb.text = "Alcance automatico (sube y baja solo)"
-                  cb.isChecked = sp0.getBoolean("auto", true)
-                  cb.setOnCheckedChangeListener { _, c -> sp0.edit().putBoolean("auto", c).apply() }
-                  l.addView(cb)
-                  addSlider(l, "Alcance de parada", "stop", 0.03f, 0.40f, 0.12f)
-                  addSlider(l, "Altura del cuerpo", "off", 0.00f, 0.50f, 0.30f)
+                  l.addView(b2)
+
+                  val b3 = Button(this)
+                  b3.text = "Detener"
+                  b3.setOnClickListener { stopService(Intent(this, CaptureService::class.java)) }
+                  l.addView(b3)
+
+                  addCheck(l, "Saltar constantemente", "jump", true)
+                  addCheck(l, "Tocar boton Ataque", "atk", true)
+                  addCheck(l, "Lanzar habilidad (Fang Fury)", "skill", true)
+                  addCheck(l, "Buscar aros naranjas (furia)", "ring", true)
+                  addCheck(l, "Tocar Automatico al iniciar (solo si esta apagado)", "autobtn", false)
+
+                  addSlider(l, "Alcance de parada", "stop", 0.02f, 0.40f, 0.06f)
+                  addSlider(l, "Altura del cuerpo", "off", 0.00f, 0.50f, 0.20f)
                   addSlider(l, "Peso del avance vertical", "vg", 0.10f, 1.00f, 0.60f)
-                  setContentView(l)
+
+                  val sv = ScrollView(this)
+                  sv.addView(l)
+                  setContentView(sv)
+              }
+
+              private fun addCheck(l: LinearLayout, label: String, key: String, def: Boolean) {
+                  val sp = getSharedPreferences("mimic", Context.MODE_PRIVATE)
+                  val cb = CheckBox(this)
+                  cb.text = label
+                  cb.isChecked = sp.getBoolean(key, def)
+                  cb.setOnCheckedChangeListener { _, c -> sp.edit().putBoolean(key, c).apply() }
+                  l.addView(cb)
               }
 
               private fun addSlider(l: LinearLayout, label: String, key: String, lo: Float, hi: Float, def: Float) {
@@ -335,47 +470,106 @@ jobs:
           import android.accessibilityservice.GestureDescription
           import android.content.Intent
           import android.graphics.Path
-          import android.os.SystemClock
           import android.view.accessibility.AccessibilityEvent
 
           class MimicAccessibilityService : AccessibilityService() {
               companion object {
                   var instance: MimicAccessibilityService? = null
-                  // Centro del joystick (fraccion de la pantalla). De tu captura: (0.146, 0.78)
+                  // Centro del joystick fijo (fraccion de pantalla). De tu captura.
                   const val JOY_X = 0.146f
                   const val JOY_Y = 0.78f
               }
 
-              private var lastAct = 0L
+              private var stroke: GestureDescription.StrokeDescription? = null
+              private var lx = 0f
+              private var ly = 0f
+              private var busy = false
+              private var wdx = 0f
+              private var wdy = 0f
+              private val taps = ArrayList<FloatArray>()
 
               override fun onServiceConnected() { instance = this }
               override fun onUnbind(i: Intent?): Boolean { instance = null; return super.onUnbind(i) }
               override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
               override fun onInterrupt() {}
 
-              // Un solo gesto con DOS dedos a la vez: joystick (dx,dy) + toque en "Ataque".
-              // (Android cancela un gesto si empieza otro, por eso van juntos.)
-              fun act(dx: Float, dy: Float, attack: Boolean, ax: Float, ay: Float) {
-                  val now = SystemClock.uptimeMillis()
-                  if (now - lastAct < 250) return
-                  lastAct = now
+              // Direccion deseada del joystick (0,0 = soltar). El dedo queda apoyado y se desliza continuo.
+              fun drive(dx: Float, dy: Float) {
+                  wdx = dx
+                  wdy = dy
+                  pump()
+              }
+
+              // Toque suelto en una posicion relativa (salto, boton, etc.)
+              fun tap(xf: Float, yf: Float) {
+                  taps.add(floatArrayOf(xf, yf))
+                  pump()
+              }
+
+              private fun pump() {
+                  if (busy) return
                   val m = resources.displayMetrics
+                  val cx = m.widthPixels * JOY_X
+                  val cy = m.heightPixels * JOY_Y
+                  val moving = wdx != 0f || wdy != 0f
                   val b = GestureDescription.Builder()
                   var n = 0
-                  if (dx != 0f || dy != 0f) {
-                      val cx = m.widthPixels * JOY_X
-                      val cy = m.heightPixels * JOY_Y
-                      val path = Path().apply {
-                          moveTo(cx, cy)
-                          lineTo(cx + dx * 100f, cy + dy * 100f)
+                  val prev = stroke
+
+                  if (moving) {
+                      val tx = cx + wdx * 100f
+                      val ty = cy + wdy * 100f
+                      if (prev == null) {
+                          val p = Path()
+                          p.moveTo(cx, cy)
+                          p.lineTo(tx, ty)
+                          val s = GestureDescription.StrokeDescription(p, 0, 100, true)
+                          stroke = s
+                          b.addStroke(s)
+                      } else {
+                          val p = Path()
+                          p.moveTo(lx, ly)
+                          p.lineTo(tx, ty)
+                          val s = prev.continueStroke(p, 0, 100, true)
+                          stroke = s
+                          b.addStroke(s)
                       }
-                      b.addStroke(GestureDescription.StrokeDescription(path, 0, 300)); n++
+                      lx = tx
+                      ly = ty
+                      n++
+                  } else if (prev != null) {
+                      val p = Path()
+                      p.moveTo(lx, ly)
+                      p.lineTo(lx, ly)
+                      b.addStroke(prev.continueStroke(p, 0, 50, false))
+                      stroke = null
+                      n++
                   }
-                  if (attack) {
-                      val path = Path().apply { moveTo(m.widthPixels * ax, m.heightPixels * ay) }
-                      b.addStroke(GestureDescription.StrokeDescription(path, 0, 300)); n++
+
+                  for (t in taps) {
+                      val p = Path()
+                      p.moveTo(m.widthPixels * t[0], m.heightPixels * t[1])
+                      b.addStroke(GestureDescription.StrokeDescription(p, 0, 120))
+                      n++
                   }
-                  if (n > 0) dispatchGesture(b.build(), null, null)
+                  taps.clear()
+                  if (n == 0) return
+
+                  busy = true
+                  val ok = dispatchGesture(b.build(), object : AccessibilityService.GestureResultCallback() {
+                      override fun onCompleted(g: GestureDescription?) {
+                          busy = false
+                          if (stroke != null || taps.isNotEmpty()) pump()
+                      }
+                      override fun onCancelled(g: GestureDescription?) {
+                          busy = false
+                          stroke = null
+                      }
+                  }, null)
+                  if (!ok) {
+                      busy = false
+                      stroke = null
+                  }
               }
           }
           EOF
@@ -404,7 +598,7 @@ jobs:
           org.gradle.jvmargs=-Xmx2048m
           android.useAndroidX=true
           kotlin.code.style=official
-          EOF
+              EOF
           cat > proj/settings.gradle.kts <<'EOF'
           pluginManagement {
               repositories {
