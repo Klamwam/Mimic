@@ -107,7 +107,9 @@ jobs:
               // ---- AJUSTES (valores sacados de tu captura) ----
               private val MIN_RUN = 6            // ancho minimo de la barra roja (baja a 4 si no detecta)
               private val PLAYER_X = 0.50f       // donde esta tu personaje en pantalla
-              private val PLAYER_Y = 0.62f
+              private val BODY_Y = 0.62f         // centro de tu cuerpo (para ignorar tu camiseta roja)
+              private val FEET_Y = 0.72f         // tus pies (referencia para caminar)
+              private val sp by lazy { getSharedPreferences("mimic", Context.MODE_PRIVATE) }
               private val ATK_X = 0.825f         // boton "Ataque"
               private val ATK_Y = 0.723f
 
@@ -175,17 +177,21 @@ jobs:
                   val svc = MimicAccessibilityService.instance
                   if (svc == null) { status("Activa la accesibilidad de Mimic", now); return }
 
+                  val stop = sp.getFloat("stop", 0.12f)   // alcance de parada
+                  val off = sp.getFloat("off", 0.30f)     // de la barra roja hacia el cuerpo del enemigo
+                  val vg = sp.getFloat("vg", 0.60f)       // peso del avance vertical
+
                   val p = img.planes[0]
                   val buf = p.buffer
                   val w = img.width
                   val h = img.height
-                  val y0 = (h * 0.12f).toInt()
+                  val y0 = (h * 0.08f).toInt()
                   val y1 = (h * 0.92f).toInt()
 
                   var found = false
                   var bestD = Float.MAX_VALUE
-                  var bx = 0f
-                  var by = 0f
+                  var bdx = 0f
+                  var bdy = 0f
                   for (y in y0 until y1) {
                       val fy = y / h.toFloat()
                       var run = 0
@@ -194,16 +200,17 @@ jobs:
                           if (x < w) {
                               val fx = x / w.toFloat()
                               // ignorar la zona de tu propio personaje (camiseta roja)
-                              val mine = abs(fx - PLAYER_X) < 0.08f && fy > PLAYER_Y - 0.12f && fy < PLAYER_Y + 0.25f
+                              val mine = abs(fx - PLAYER_X) < 0.08f && fy > BODY_Y - 0.12f && fy < BODY_Y + 0.25f
                               red = !mine && isRed(buf, y * p.rowStride + x * p.pixelStride)
                           }
                           if (red) {
                               run++
                           } else {
                               if (run >= MIN_RUN) {
-                                  val cx = (x - run / 2f) / w
-                                  val d = hypot(cx - PLAYER_X, fy - PLAYER_Y)
-                                  if (d < bestD) { bestD = d; bx = cx; by = fy; found = true }
+                                  val ex = (x - run / 2f) / w - PLAYER_X
+                                  val ey = (fy + off - FEET_Y) * vg
+                                  val d = hypot(ex, ey)
+                                  if (d < bestD) { bestD = d; bdx = ex; bdy = ey; found = true }
                               }
                               run = 0
                           }
@@ -211,11 +218,8 @@ jobs:
                   }
 
                   if (found) {
-                      status("Enemigo detectado", now)
-                      val dx = bx - PLAYER_X
-                      val dy = (by + 0.08f) - PLAYER_Y   // la barra esta sobre la cabeza del enemigo
-                      val d = hypot(dx, dy)
-                      if (d > 0.10f) svc.act(dx / d, dy / d, true, ATK_X, ATK_Y)
+                      status("Enemigo d=" + String.format("%.2f", bestD) + " (alcance " + String.format("%.2f", stop) + ")", now)
+                      if (bestD > stop) svc.act(bdx / bestD, bdy / bestD, true, ATK_X, ATK_Y)
                       else svc.act(0f, 0f, true, ATK_X, ATK_Y)
                   } else {
                       status("Buscando enemigos...", now)
@@ -243,6 +247,8 @@ jobs:
           import android.provider.Settings
           import android.widget.Button
           import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
 
           class MainActivity : Activity() {
               private val REQ = 1
@@ -258,7 +264,7 @@ jobs:
                       setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
                   })
                   l.addView(Button(this).apply {
-                      text = "2. Iniciar captura y copiar"
+                      text = "2. Iniciar captura y farmear"
                       setOnClickListener {
                           val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                           startActivityForResult(mpm.createScreenCaptureIntent(), REQ)
@@ -268,7 +274,32 @@ jobs:
                       text = "Detener"
                       setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
                   })
+                  addSlider(l, "Alcance de parada", "stop", 0.03f, 0.40f, 0.12f)
+                  addSlider(l, "Altura del cuerpo", "off", 0.00f, 0.50f, 0.30f)
+                  addSlider(l, "Peso del avance vertical", "vg", 0.10f, 1.00f, 0.60f)
                   setContentView(l)
+              }
+
+              private fun addSlider(l: LinearLayout, label: String, key: String, lo: Float, hi: Float, def: Float) {
+                  val sp = getSharedPreferences("mimic", Context.MODE_PRIVATE)
+                  val tv = TextView(this)
+                  tv.setPadding(0, 32, 0, 0)
+                  val sb = SeekBar(this)
+                  sb.max = 100
+                  val cur = sp.getFloat(key, def)
+                  sb.progress = (((cur - lo) / (hi - lo)) * 100f).toInt()
+                  tv.text = label + ": " + String.format("%.2f", cur)
+                  sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                          val v = lo + (hi - lo) * p / 100f
+                          sp.edit().putFloat(key, v).apply()
+                          tv.text = label + ": " + String.format("%.2f", v)
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  l.addView(tv)
+                  l.addView(sb)
               }
 
               override fun onActivityResult(req: Int, res: Int, data: Intent?) {
