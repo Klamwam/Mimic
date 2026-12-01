@@ -177,7 +177,14 @@ jobs:
                   val svc = MimicAccessibilityService.instance
                   if (svc == null) { status("Activa la accesibilidad de Mimic", now); return }
 
-                  val stop = sp.getFloat("stop", 0.12f)   // alcance de parada
+                  var stop = sp.getFloat("stop", 0.12f)   // alcance de parada
+                  if (sp.getBoolean("auto", true)) {
+                      // Alcance automatico: sube y baja entre 0.05 y 0.30 cada 8 segundos
+                      val period = 8000L
+                      val t = (now % period).toFloat() / period
+                      val tri = if (t < 0.5f) t * 2f else (1f - t) * 2f
+                      stop = 0.05f + 0.25f * tri
+                  }
                   val off = sp.getFloat("off", 0.30f)     // de la barra roja hacia el cuerpo del enemigo
                   val vg = sp.getFloat("vg", 0.60f)       // peso del avance vertical
 
@@ -246,6 +253,7 @@ jobs:
           import android.os.Bundle
           import android.provider.Settings
           import android.widget.Button
+          import android.widget.CheckBox
           import android.widget.LinearLayout
           import android.widget.SeekBar
           import android.widget.TextView
@@ -274,6 +282,12 @@ jobs:
                       text = "Detener"
                       setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
                   })
+                  val sp0 = getSharedPreferences("mimic", Context.MODE_PRIVATE)
+                  val cb = CheckBox(this)
+                  cb.text = "Alcance automatico (sube y baja solo)"
+                  cb.isChecked = sp0.getBoolean("auto", true)
+                  cb.setOnCheckedChangeListener { _, c -> sp0.edit().putBoolean("auto", c).apply() }
+                  l.addView(cb)
                   addSlider(l, "Alcance de parada", "stop", 0.03f, 0.40f, 0.12f)
                   addSlider(l, "Altura del cuerpo", "off", 0.00f, 0.50f, 0.30f)
                   addSlider(l, "Peso del avance vertical", "vg", 0.10f, 1.00f, 0.60f)
